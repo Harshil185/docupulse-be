@@ -5,6 +5,7 @@ import { BullModule } from '@nestjs/bullmq';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { AppController } from './app.controller.js';
 import { DocumentsModule } from './documents/documents.module.js';
+import { SearchModule } from './search/search.module.js';
 
 @Module({
   imports: [
@@ -35,6 +36,7 @@ import { DocumentsModule } from './documents/documents.module.js';
     }),
 
     DocumentsModule,
+    SearchModule,
   ],
   controllers: [AppController],
 })
