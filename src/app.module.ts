@@ -4,6 +4,7 @@ import { MongooseModule } from '@nestjs/mongoose';
 import { BullModule } from '@nestjs/bullmq';
 import { EventEmitterModule } from '@nestjs/event-emitter';
 import { AppController } from './app.controller.js';
+import { DocumentsModule } from './documents/documents.module.js';
 
 @Module({
   imports: [
@@ -32,6 +33,8 @@ import { AppController } from './app.controller.js';
         };
       },
     }),
+
+    DocumentsModule,
   ],
   controllers: [AppController],
 })
