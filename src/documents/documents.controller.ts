@@ -3,29 +3,47 @@ import {
   Controller,
   Get,
   Headers,
+  MessageEvent,
+  NotFoundException,
   Param,
   Post,
   Query,
+  Sse,
   UploadedFile,
   UseInterceptors,
 } from '@nestjs/common';
 import { FileInterceptor } from '@nestjs/platform-express';
 import {
   ApiBody,
+  ApiCreatedResponse,
   ApiConsumes,
   ApiHeader,
+  ApiOkResponse,
   ApiOperation,
   ApiQuery,
+  ApiProduces,
   ApiSecurity,
   ApiTags,
 } from '@nestjs/swagger';
 import { DocumentsService } from './documents.service.js';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Observable, fromEvent, map, merge, of, takeWhile } from 'rxjs';
+import {
+  DocumentProgressEventDto,
+  DocumentRecordResponseDto,
+  QueueStatsResponseDto,
+  RetryDocumentResponseDto,
+  UploadDocumentResponseDto,
+} from './dto/document-responses.dto.js';
 
 @ApiTags('Documents & BullMQ Pipeline')
 @ApiSecurity('tenant-id')
 @Controller('api/documents')
 export class DocumentsController {
-  constructor(private readonly documentsService: DocumentsService) {}
+  constructor(
+    private readonly documentsService: DocumentsService,
+    private readonly eventEmitter: EventEmitter2,
+  ) {}
 
   private requireTenant(tenantId?: string): string {
     if (!tenantId || !tenantId.trim()) {
@@ -38,6 +56,7 @@ export class DocumentsController {
   @ApiOperation({
     summary: 'Upload a .pdf, .md, or .txt file for async BullMQ chunking',
   })
+  @ApiCreatedResponse({ type: UploadDocumentResponseDto })
   @ApiHeader({
     name: 'x-tenant-id',
     required: false,
@@ -94,12 +113,14 @@ export class DocumentsController {
     summary:
       'Inspect live BullMQ job counts (waiting, active, completed, failed)',
   })
+  @ApiOkResponse({ type: QueueStatsResponseDto })
   getQueueStats() {
     return this.documentsService.getQueueStats();
   }
 
   @Get()
   @ApiOperation({ summary: 'List all documents for the current tenant' })
+  @ApiOkResponse({ type: DocumentRecordResponseDto, isArray: true })
   @ApiQuery({
     name: 'status',
     required: false,
@@ -117,6 +138,7 @@ export class DocumentsController {
 
   @Get(':id')
   @ApiOperation({ summary: 'Get document metadata and ingestion status' })
+  @ApiOkResponse({ type: DocumentRecordResponseDto })
   getDocument(
     @Headers('x-tenant-id') tenantId: string,
     @Param('id') id: string,
@@ -126,6 +148,7 @@ export class DocumentsController {
 
   @Post(':id/retry')
   @ApiOperation({ summary: 'Retry a failed BullMQ document ingestion job' })
+  @ApiOkResponse({ type: RetryDocumentResponseDto })
   retryDocument(
     @Headers('x-tenant-id') tenantId: string,
     @Param('id') id: string,
@@ -133,6 +156,59 @@ export class DocumentsController {
     return this.documentsService.retryFailedJob(
       this.requireTenant(tenantId),
       id,
+    );
+  }
+
+  @Sse(':id/progress')
+  @ApiOperation({
+    summary:
+      'Stream real-time BullMQ ingestion progress via Server-Sent Events (SSE)',
+  })
+  @ApiProduces('text/event-stream')
+  @ApiOkResponse({
+    description: 'SSE stream of document ingestion progress events',
+    type: DocumentProgressEventDto,
+  })
+  @ApiHeader({ name: 'x-tenant-id', required: false })
+  @ApiQuery({
+    name: 'tenantId',
+    required: false,
+    description: 'Optional query param for browser EventSource',
+  })
+  async streamProgress(
+    @Param('id') id: string,
+    @Headers('x-tenant-id') headerTenant?: string,
+    @Query('tenantId') queryTenant?: string,
+  ): Promise<Observable<MessageEvent>> {
+    const tenant = this.requireTenant(headerTenant || queryTenant);
+    const doc = await this.documentsService.getDocument(tenant, id);
+
+    const initialEvent: MessageEvent = {
+      data: {
+        documentId: String(doc._id),
+        tenantId: doc.tenantId,
+        status: doc.status,
+        progress: doc.progress,
+        chunkCount: doc.chunkCount,
+        errorMessage: doc.errorMessage,
+      },
+    };
+
+    // If already finished, emit final state and close stream cleanly
+    if (doc.status === 'completed' || doc.status === 'failed') {
+      return of(initialEvent);
+    }
+
+    const live$ = fromEvent<Record<string, unknown>>(
+      this.eventEmitter,
+      `doc.progress.${id}`,
+    ).pipe(map((payload): MessageEvent => ({ data: payload })));
+
+    return merge(of(initialEvent), live$).pipe(
+      takeWhile((evt) => {
+        const data = evt.data as { status?: string };
+        return data.status !== 'completed' && data.status !== 'failed';
+      }, true), // inclusive=true emits the final completed/failed event before closing
     );
   }
 }
